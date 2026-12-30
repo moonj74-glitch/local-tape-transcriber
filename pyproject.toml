@@ -1,0 +1,44 @@
+# Package metadata for local-tape-transcriber.
+# Prepared by Vibe Computer Code for B8 shared-package review.
+# Private project: not published to any package index.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-tape-transcriber"
+version = "0.1.0"
+description = "Local, explicitly requested tape transcription. Never uploads audio."
+readme = "PACKAGE_README.md"
+requires-python = ">=3.10"
+license = {text = "Private — all rights reserved; not for redistribution."}
+authors = [{name = "Jason"}]
+keywords = ["transcription", "whisper", "local", "private"]
+classifiers = [
+    "Private :: Do Not Upload",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+]
+# Base install intentionally has NO heavy required dependencies.
+# Path/approved helpers and draft_checks work with the standard library alone.
+dependencies = []
+
+[project.optional-dependencies]
+# Install with: py -m pip install -e '.[transcription]'
+# These match the pinned versions already proven in the existing .venv.
+transcription = [
+    "faster-whisper==1.2.1",
+    "numpy==2.5.5",
+]
+
+[project.scripts]
+local-tape-transcriber = "transcriber:console_main"
+local-tape-batch = "batch:console_main"
+
+[tool.setuptools]
+# Ship the existing top-level modules in place; originals are not moved.
+py-modules = ["transcriber", "draft_checks", "batch"]
+
+[tool.setuptools.package-data]
+"*" = []

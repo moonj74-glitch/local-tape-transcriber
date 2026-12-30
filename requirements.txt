@@ -1,0 +1,15 @@
+# Base (lightweight) requirements for local-tape-transcriber.
+# Prepared by Vibe Computer Code for B8 shared-package review.
+#
+# The base install has NO third-party required dependencies.
+# transcriber.py, draft_checks.py and batch.py import faster_whisper and
+# numpy lazily, so path/approved helpers, draft checks, locking, hashing,
+# timestamp formatting and all unit tests run on the standard library alone.
+#
+# For actual local transcription, install the optional extra instead:
+#   py -m pip install -e '.[transcription]'
+# or:
+#   py -m pip install -r requirements-transcription.txt
+#
+# See requirements-lock.txt for the full pinned transitive dependency set
+# captured from the existing .venv on Jason's PC.

@@ -1,0 +1,16 @@
+# Optional transcription extra for local-tape-transcriber.
+# Prepared by Vibe Computer Code for B8 shared-package review.
+#
+# Install with:
+#   py -m pip install -r requirements-transcription.txt
+# or:
+#   py -m pip install -e '.[transcription]'
+#
+# These pins match the versions already proven in the existing .venv
+# on Jason's PC (see requirements-lock.txt for the full transitive set).
+# The Faster Whisper model files and FFmpeg are NOT Python packages;
+# they must be installed separately (see README). No model download
+# occurs during pip install.
+
+faster-whisper==1.2.1
+numpy==2.5.5

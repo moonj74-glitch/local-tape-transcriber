@@ -1,0 +1,41 @@
+# MANIFEST.in for local-tape-transcriber
+# Prepared by Vibe Computer Code for B8 shared-package review.
+# Only source, tests, docs and package metadata go into the sdist.
+# All private/runtime assets are excluded.
+
+include PACKAGE_README.md
+exclude README.md
+include pyproject.toml
+include requirements.txt
+include requirements-transcription.txt
+include requirements-lock.txt
+include transcriber.py
+include draft_checks.py
+include batch.py
+
+# Test sources only (no data, no job outputs, no audio).
+include tests/test_*.py
+include tests/qc_compare.py
+include tests/synthetic_bench.py
+
+# --- Explicit exclusions: private/runtime material ---
+prune .venv
+prune models
+prune tests/real-tape-pilot-*
+prune tests/synthetic-job
+prune tests/synthetic-batch-job
+prune tests/synthetic-offline-job
+
+global-exclude *.pyc *.pyo *.pyd
+global-exclude *.wav *.mp3 *.m4a *.mp4 *.mov *.mkv *.ogg *.opus *.flac *.webm *.aac *.wma
+global-exclude *.db *.sqlite *.sqlite3 *.lock
+global-exclude .env .env.*
+global-exclude transcript.txt transcript.srt transcript.json listening-review.json
+global-exclude section-*.json job.json job.lock finalizing.json finalized.json
+global-exclude synthetic-results.json synthetic-batch.json synthetic-speech.wav
+global-exclude .writing-*.tmp
+
+prune __pycache__
+prune .pytest_cache
+prune build
+prune dist

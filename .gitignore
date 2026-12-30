@@ -1,0 +1,74 @@
+# .gitignore for local-tape-transcriber
+# Prepared by Vibe Computer Code for B8 shared-package review.
+# Only source, tests, docs and package metadata are publishable.
+# Everything below is private/runtime material and must never be committed.
+
+# --- Python virtual environment (private, machine-specific) ---
+.venv/
+venv/
+env/
+
+# --- Speech model files (private, large, separately installed) ---
+models/
+
+# --- Python bytecode and caches ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+
+# --- Synthetic/real job folders and their outputs (private runtime data) ---
+tests/synthetic-job/
+tests/synthetic-batch-job/
+tests/synthetic-offline-job/
+tests/local-*/
+tests/synthetic-batch.json
+
+# --- Job outputs anywhere (transcripts, sections, manifests, locks) ---
+transcript.txt
+transcript.srt
+transcript.json
+listening-review.json
+section-*.json
+job.json
+job.lock
+finalizing.json
+finalized.json
+synthetic-results.json
+.writing-*.tmp
+
+# --- Audio/video recordings (private source material) ---
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.mov
+*.mkv
+*.ogg
+*.opus
+*.flac
+*.webm
+*.aac
+*.wma
+
+# --- Databases, locks, env files, secrets ---
+*.db
+*.sqlite
+*.sqlite3
+*.lock
+.env
+.env.*
+*.pem
+*.key
+credentials*
+secrets*
+
+# --- Build/packaging artifacts ---
+build/
+dist/
+*.egg-info/
+*.egg
