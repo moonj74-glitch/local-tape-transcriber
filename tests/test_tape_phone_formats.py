@@ -3,6 +3,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from tape_fixture import numpy, t
 
@@ -28,6 +30,14 @@ class PhoneFormats(unittest.TestCase):
                         continue  # a jump into WMA lands 0.09 s late, as it always did
                     first = round(start * 16000)   # the right moment, not only the right length
                     self.assertGreater(numpy.corrcoef(got[800:80000], whole[first + 800:first + 80000])[0, 1], .95)
+
+    def test_a_gap_inside_a_wma_is_still_refused(self):
+        # Found by GPT, 2027-01-01.
+        short = SimpleNamespace(returncode=0, stdout=numpy.full(15200, .1, '<f4').tobytes())
+        with patch.object(t.subprocess, 'run', return_value=short), patch.object(t, 'probe', return_value=10.0):
+            with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                t.read_audio(Path('a.wma'), 2.0, 1.0)
+            self.assertEqual(len(t.read_audio(Path('a.wma'), 9.0, 1.0)), 15200)
 
 
 if __name__ == '__main__':

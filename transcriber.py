@@ -226,7 +226,8 @@ def read_audio(audio, start, duration, *, audio_filter=None):
     signal=np.frombuffer(p.stdout, dtype='<f4')[:round(duration*16000)].copy()
     # Allow one sample of rounding, not a missing fraction of a word.
     missing=round(duration*16000)-len(signal)
-    if audio.suffix.lower()=='.wma' and missing<=1600: missing=0  # its stated length is up to two packets too long
+    if 1<missing<=1600 and audio.suffix.lower()=='.wma' and start+duration>=probe(audio)-.01:
+        missing=0  # only at the very end: a WMA's stated length is up to two packets too long
     if not np.isfinite(signal).all() or (missing>1 and abs(missing-opus_padding(audio,start+duration))>1):
         fail('Incomplete or invalid audio section. Inspect the source.')
     # A single track may still have two channels that cancel in the mono mix.
