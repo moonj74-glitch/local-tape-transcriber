@@ -215,15 +215,18 @@ def opus_padding(audio, end):
 def read_audio(audio, start, duration, *, audio_filter=None):
     import numpy as np
     args=[str(FFBIN/'ffmpeg.exe'), '-hide_banner','-loglevel','error','-xerror','-threads','1','-nostdin','-protocol_whitelist','file,pipe',
-          '-ss',str(start),'-i',str(audio),'-t',str(duration),'-map','0:a:0','-vn']
+          # A jump into AAC loses its first moment, so land a second early and drop that second.
+          # AAC and WMA also stop a little before -t, so ask for more and keep exactly what was wanted.
+          *(['-ss',str(start-1)] if start>1 else []),'-i',str(audio),'-ss',str(min(start,1)),'-t',str(duration+.25),'-map','0:a:0','-vn']
     if audio_filter:
         args.extend(['-af', audio_filter])
     args.extend(['-ac','1','-ar','16000','-f','f32le','pipe:1'])
     p=subprocess.run(args, capture_output=True, timeout=180, env=safe_env(), creationflags=CREATE_NO_WINDOW | BELOW_NORMAL)
     if p.returncode or not p.stdout or len(p.stdout)%4: fail('Could not decode this audio section; progress is preserved.')
-    signal=np.frombuffer(p.stdout, dtype='<f4').copy()
+    signal=np.frombuffer(p.stdout, dtype='<f4')[:round(duration*16000)].copy()
     # Allow one sample of rounding, not a missing fraction of a word.
     missing=round(duration*16000)-len(signal)
+    if audio.suffix.lower()=='.wma' and missing<=1600: missing=0  # its stated length is up to two packets too long
     if not np.isfinite(signal).all() or (missing>1 and abs(missing-opus_padding(audio,start+duration))>1):
         fail('Incomplete or invalid audio section. Inspect the source.')
     # A single track may still have two channels that cancel in the mono mix.
@@ -233,7 +236,7 @@ def read_audio(audio, start, duration, *, audio_filter=None):
     if quiet.any():
         args[args.index('-ac')+1]='2'
         stereo=subprocess.run(args,capture_output=True,timeout=180,env=safe_env(),creationflags=CREATE_NO_WINDOW | BELOW_NORMAL)
-        if stereo.returncode or len(stereo.stdout)!=len(signal)*8:
+        if stereo.returncode or len(stereo.stdout)!=len(p.stdout)*2:
             fail('Cannot check silent audio against the individual channels.')
         channels=np.frombuffer(stereo.stdout,dtype='<f4')[:blocks.size*2].reshape(-1,3200)
         if channels[quiet].any():
