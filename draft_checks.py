@@ -86,6 +86,8 @@ def review(segments,meta):
     last=None
     for s in segments:
         a,b=s['start'],s['end']
+        if s.get('digital_silence'):
+            mark(a,b,'Words timed entirely in digital silence. Check for invented speech.')
         if a-cursor>=5:
             mark(cursor,a,'No words returned for at least five seconds')
         if a<cursor-.025:
@@ -110,12 +112,10 @@ def review(segments,meta):
     return sorted(flags,key=lambda x:x['start'])
 
 
-def coverage(folder,meta):
+def coverage(folder,meta,unconfirmed=None):
     """Require one consecutive prefix. Scan before doing any further work."""
     count=math.ceil((meta['end']-meta['start'])/meta['chunk_seconds'])
     paths=set(folder.glob('section-*.json'))
-    if paths and meta.get('version')==1:
-        raise ValueError('Legacy sections lack source binding. Preserve them and start a new job.')
     if len(paths)>count or any(folder/f'section-{i+1:05d}.json' not in paths for i in range(len(paths))):
         raise ValueError('Unexpected sections or gap in saved sections. Inspect the job.')
     segments=[]
@@ -123,7 +123,10 @@ def coverage(folder,meta):
         path=folder/f'section-{i+1:05d}.json'
         start=meta['start']+i*meta['chunk_seconds']
         stop=min(meta['end'],start+meta['chunk_seconds'])
-        segments.extend(verify(read(path),i,start,stop,meta))
+        part=read(path)
+        segments.extend(verify(part,i,start,stop,meta))
+        if unconfirmed is not None and (meta['version']==1 or part.get('decoded_source_sha256')!=meta['audio_sha256']):
+            unconfirmed.append(i+1)
     return len(paths),segments
 
 
@@ -142,10 +145,10 @@ def final_data(render,segments,meta):
 def final_state(folder,meta,files,sections_complete):
     present=[name for name in files if os.path.lexists(folder/name)]
     if meta['version'] < 3:
-        if present and (len(present)!=len(files) or not sections_complete):
+        if present and not sections_complete:
             raise ValueError('Partial final set. Inspect the job without overwriting it.')
         verify_drafts(folder, files, present)
-        return 'complete' if present else 'resume'
+        return 'complete' if len(present)==len(files) else 'resume'
 
     plan_path=folder/'finalizing.json'
     receipt_path=folder/'finalized.json'
@@ -183,15 +186,15 @@ def finalize(folder,meta,files):
         if not os.path.lexists(folder/'finalizing.json'):
             atomic_new(folder/'finalizing.json',plan)
     for name,content in files.items():
-        if meta['version'] < 3 or not os.path.lexists(folder/name):
+        if not os.path.lexists(folder/name):
             atomic_new(folder/name,content)
     if meta['version'] >= 3:
         verify_drafts(folder,files,files)
         atomic_new(folder/'finalized.json',plan)
 
 
-def inspect(folder,meta,render):
-    count,segments=coverage(folder,meta)
+def inspect(folder,meta,render,unconfirmed=None):
+    count,segments=coverage(folder,meta,unconfirmed)
     total=math.ceil((meta['end']-meta['start'])/meta['chunk_seconds'])
     files=final_data(render,segments,meta)
     return final_state(folder,meta,files,count==total),count,segments

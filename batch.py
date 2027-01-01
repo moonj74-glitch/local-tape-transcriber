@@ -79,7 +79,7 @@ def main(argv=None):
                 if args.recover and Path(job[3]).is_dir():
                     state=t.main(job+['--check'],expected_sha256=digest)
                 else:
-                    t.main(job)
+                    t.main(job,expected_sha256=digest)
                     state='new'
             states.append(state)
             try: report=json.loads(stream.getvalue())
@@ -88,7 +88,7 @@ def main(argv=None):
         elif args.recover and Path(job[3]).is_dir():
             states.append(t.main(job+['--check'],expected_sha256=digest))
         else:
-            t.main(job)
+            t.main(job,expected_sha256=digest)
             states.append('new')
     if not args.run:
         if json_preview:

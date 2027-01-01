@@ -2,14 +2,16 @@
 """Local, explicitly requested tape transcription. Never uploads audio."""
 from __future__ import annotations
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import draft_checks as dc
 
 # Configurable paths (Vibe Computer Code, B8 shared-package): each value can be
@@ -191,6 +193,25 @@ def lower_priority():
         print('Could not lower process priority; the selected thread limit still applies.', file=sys.stderr)
 
 
+def is_silent(pcm):
+    # Unsigned 8-bit PCM is centered at 128; decoded float PCM at zero.
+    return pcm.count(128)==len(pcm) if isinstance(pcm,bytes) else len(pcm)>0 and not pcm.any()
+
+def opus_padding(audio, end):
+    # Ogg Opus duration can include the initial samples the decoder must skip.
+    # Only credit the measured pre-skip at EOF, never a short interior section.
+    if audio.suffix.lower() not in ('.opus','.ogg'): return 0
+    result=subprocess.run([str(FFBIN/'ffprobe.exe'),'-v','error','-protocol_whitelist','file,pipe',
+        '-select_streams','a:0','-read_intervals','%+#1','-show_entries',
+        'packet_side_data=skip_samples:stream=codec_name,duration,sample_rate','-of','json',str(audio)],
+        capture_output=True,text=True,timeout=30,env=safe_env(),creationflags=CREATE_NO_WINDOW)
+    if result.returncode: return 0
+    data=json.loads(result.stdout)
+    stream=data['streams'][0]
+    if stream['codec_name']!='opus' or abs(float(stream['duration'])-end)>1/16000: return 0
+    skip=sum(s.get('skip_samples',0) for s in data['packets'][0].get('side_data_list',[]))
+    return round(skip*16000/int(stream['sample_rate']))
+
 def read_audio(audio, start, duration, *, audio_filter=None):
     import numpy as np
     args=[str(FFBIN/'ffmpeg.exe'), '-hide_banner','-loglevel','error','-xerror','-threads','1','-nostdin','-protocol_whitelist','file,pipe',
@@ -202,8 +223,21 @@ def read_audio(audio, start, duration, *, audio_filter=None):
     if p.returncode or not p.stdout or len(p.stdout)%4: fail('Could not decode this audio section; progress is preserved.')
     signal=np.frombuffer(p.stdout, dtype='<f4').copy()
     # Allow one sample of rounding, not a missing fraction of a word.
-    if len(signal)<round(duration*16000)-1 or not np.isfinite(signal).all():
+    missing=round(duration*16000)-len(signal)
+    if not np.isfinite(signal).all() or (missing>1 and abs(missing-opus_padding(audio,start+duration))>1):
         fail('Incomplete or invalid audio section. Inspect the source.')
+    # A single track may still have two channels that cancel in the mono mix.
+    # Check only when the downmix contains a silent 100 ms block.
+    blocks=signal[:len(signal)//1600*1600].reshape(-1,1600)
+    quiet=~blocks.any(axis=1)
+    if quiet.any():
+        args[args.index('-ac')+1]='2'
+        stereo=subprocess.run(args,capture_output=True,timeout=180,env=safe_env(),creationflags=CREATE_NO_WINDOW | BELOW_NORMAL)
+        if stereo.returncode or len(stereo.stdout)!=len(signal)*8:
+            fail('Cannot check silent audio against the individual channels.')
+        channels=np.frombuffer(stereo.stdout,dtype='<f4')[:blocks.size*2].reshape(-1,3200)
+        if channels[quiet].any():
+            fail('Channels cancel in the mono mix. Inspect individual channels before transcription.')
     return signal
 
 def render(segments, meta):
@@ -234,14 +268,17 @@ def main(argv=None, *, expected_sha256=None):
     parser.add_argument('--check',action='store_true',help='Read-only integrity check of a previous job. No text displayed.')
     parser.add_argument('--run',action='store_true',help='Actually transcribe on CPU')
     parser.add_argument('--resume',action='store_true',help='Resume a previous interrupted job')
+    parser.add_argument('--confirm-reviewed-sections',action='store_true',
+                        help='Resume older work only after personally checking saved sections against this tape.')
     a=parser.parse_args(argv)
+    if a.confirm_reviewed_sections and not a.resume: fail('Confirmation requires --resume.')
     if a.check and (a.run or a.resume): fail('--check is read-only.')
     if a.resume and not a.run: fail('--resume requires --run.')
     audio=approved(a.audio,exists=True)
     if audio.suffix.lower() not in EXT: fail('Unsupported recording extension.')
     output=approved(a.output,exists=a.resume or a.check,folder=a.resume or a.check)
     stamp_before_probe=source_stamp(audio)
-    source_sha256=sha256(audio) if a.run or a.check else expected_sha256
+    source_sha256=sha256(audio) if a.run or a.check or expected_sha256 is not None else None
     if expected_sha256 is not None and source_sha256!=expected_sha256:
         fail('Source bytes changed since batch preflight. No output was written for this selection.')
     duration=probe(audio)
@@ -264,8 +301,6 @@ def main(argv=None, *, expected_sha256=None):
     if a.resume or a.check:
         saved=dc.read(output/'job.json')
         if not isinstance(saved,dict) or saved.get('version') not in (1,2,3): fail('Invalid job manifest')
-        if saved['version']==1 and a.resume:
-            fail('Legacy jobs lack section source binding. Preserve the folder and start a new job.')
         if saved['version']==1 and a.vad: fail('Legacy jobs do not use VAD.')
         if saved['version']<3 and a.tape_filter: fail('Legacy jobs do not use the tape filter.')
     version = saved['version'] if saved is not None else 3
@@ -279,8 +314,12 @@ def main(argv=None, *, expected_sha256=None):
     if (a.resume or a.check) and saved!=identity:
         fail('Resume refused: job settings or source/model hash do not match.')
     if a.check:
-        state,done,segments=dc.inspect(output,identity,render)
+        unconfirmed=[]
+        state,done,segments=dc.inspect(output,identity,render,unconfirmed)
+        needs_review=state=='resume' and needs_confirmation(output,version,unconfirmed)
+        if needs_review and expected_sha256 is not None: fail(REVIEW_REQUIRED)
         print(json.dumps(dict(mode='read-only',state=state,sections=done,total=count,
+              resume_review=REVIEW_REQUIRED if needs_review else None,
               legacy=identity['version']==1,review_windows=len(dc.review(segments,identity)) if done==count else None,
               api_calls=0,verified_transcript=False,
               caution='File integrity only. Even zero flagged passages may contain incorrect words. Respect prior listening notes.',
@@ -288,6 +327,15 @@ def main(argv=None, *, expected_sha256=None):
         return state
     with recording_lock(identity['audio_sha256']):
         return run_locked(a,audio,output,identity,count,end,stamp_before_probe)
+
+REVIEW_REQUIRED=('Older sections need listening against the original tape. After checking them, '
+                 'resume this job individually with --confirm-reviewed-sections or start a separate job.')
+
+def needs_confirmation(output,version,unconfirmed):
+    # A matching partial publication already passed the old end-of-run check.
+    # V1 has no section binding, so it always needs explicit review before reuse.
+    marker='finalizing.json' if version>=3 else 'transcript.txt'
+    return bool(unconfirmed) and (version==1 or not (output/marker).exists())
 
 def run_locked(a,audio,output,identity,count,end,source_version):
     manifest=output/'job.json'
@@ -302,16 +350,30 @@ def run_locked(a,audio,output,identity,count,end,source_version):
             except OSError:
                 pass
             raise
-    with job_lock(output):
+    with job_lock(output), ExitStack() as scratch:
         if dc.read(manifest)!=identity: fail('Manifest changed while acquiring the job lock.')
         if a.resume:
-            state,done,all_segments=dc.inspect(output,identity,render)
+            unconfirmed=[]
+            state,done,all_segments=dc.inspect(output,identity,render,unconfirmed)
             if state=='complete': fail('Final files already exist. Preserve this job.')
+            # Older writers could save a section before noticing a source change.
+            if not a.confirm_reviewed_sections and needs_confirmation(output,identity['version'],unconfirmed):
+                fail(REVIEW_REQUIRED)
         else:
             done,all_segments=0,[]
         os.environ.update({'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','HF_HUB_DISABLE_TELEMETRY':'1',
                            'OMP_NUM_THREADS':str(a.threads),'OPENBLAS_NUM_THREADS':str(a.threads),'MKL_NUM_THREADS':str(a.threads)})
         model=None
+        if done<count:
+            # FFmpeg opens a filename, not our previously hashed file handle.
+            # Decode one verified private copy so swapping source folders cannot mix tapes.
+            temp=Path(scratch.enter_context(tempfile.TemporaryDirectory(dir=output)))
+            snapshot=temp/('source'+audio.suffix)
+            shutil.copyfile(audio,snapshot)
+            if sha256(snapshot)!=identity['audio_sha256']: fail('The source changed while copying.')
+            duration=probe(snapshot)
+            if (min(duration,a.start+a.seconds) if a.seconds is not None else duration)!=end:
+                fail('The source changed while measuring duration.')
         print(f'Local CPU transcription; {count} section(s). No API calls.',flush=True)
         for index in range(done,count):
             start=a.start+index*CHUNK; stop=min(end,start+CHUNK)
@@ -321,13 +383,10 @@ def run_locked(a,audio,output,identity,count,end,source_version):
                 model=WhisperModel(str(MODEL),device='cpu',compute_type='int8',cpu_threads=a.threads,num_workers=1,local_files_only=True)
             decode_start=max(a.start,start-OVERLAP); decode_end=min(end,stop+OVERLAP)
             require_same_source(audio, source_version)
-            signal=read_audio(audio,decode_start,decode_end-decode_start,
+            signal=read_audio(snapshot,decode_start,decode_end-decode_start,
                               audio_filter=identity.get('audio_filter'))
             require_same_source(audio, source_version, identity['audio_sha256'])
-            # Unsigned 8-bit PCM is centered at 128; float PCM at zero.
-            silent = (signal.count(128)==len(signal) if isinstance(signal, bytes)
-                      else len(signal)>0 and not signal.any())
-            if silent:
+            if is_silent(signal):
                 parts=()
             else:
                 parts,info=model.transcribe(signal,language='en',beam_size=5,vad_filter=a.vad,condition_on_previous_text=False)
@@ -335,7 +394,7 @@ def run_locked(a,audio,output,identity,count,end,source_version):
             for seg in parts:
                 # Model padding can put a cue beyond the audio supplied for this section.
                 begin,finish=float(seg.start),float(seg.end)
-                if not math.isfinite(begin) or not math.isfinite(finish):
+                if not math.isfinite(begin) or not math.isfinite(finish) or finish<=begin:
                     fail('Invalid model timestamp; section not saved.')
                 left=max(decode_start,decode_start+begin)
                 right=min(decode_end,decode_start+finish)
@@ -345,7 +404,12 @@ def run_locked(a,audio,output,identity,count,end,source_version):
                 if text and rounded_right>rounded_left and start<=midpoint<stop:
                     segments.append({'start':rounded_left,'end':rounded_right,'text':text,
                       'avg_logprob':round(float(seg.avg_logprob),4),'no_speech_probability':round(float(seg.no_speech_prob),4)})
-            record=dict(index=index,start=start,end=stop,segments=segments)
+                    rate=8000 if isinstance(signal,bytes) else 16000
+                    window=signal[round((left-decode_start)*rate):round((right-decode_start)*rate)]
+                    if len(window) and is_silent(window):
+                        segments[-1]['digital_silence']=True
+            record=dict(index=index,start=start,end=stop,segments=segments,
+                        decoded_source_sha256=identity['audio_sha256'])
             if identity['version']>=2: dc.seal(record,identity)
             dc.verify(record,index,start,stop,identity)
             require_same_source(audio, source_version)
