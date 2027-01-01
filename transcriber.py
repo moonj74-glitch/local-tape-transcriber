@@ -62,7 +62,7 @@ def safe_env():
     env['PATH'] = str(FFBIN) + os.pathsep + r'C:\Windows\System32'
     return env
 
-def probe(audio):
+def reported_duration(audio):
     result = subprocess.run([str(FFBIN/'ffprobe.exe'), '-v', 'error', '-protocol_whitelist', 'file,pipe',
         '-show_entries', 'format=duration:stream=codec_type,duration,start_time', '-of', 'json', str(audio)],
         capture_output=True, text=True, timeout=30, env=safe_env(), creationflags=CREATE_NO_WINDOW)
@@ -84,6 +84,39 @@ def probe(audio):
     if abs(float(audio_track.get('start_time',0)))>.25:
         fail('Audio has a nonzero start beyond 250 ms. Inspect timestamps before transcription.')
     return duration
+
+# Bitrate estimates, chained Ogg clocks and stalled capture timestamps are
+# not sample counts. Measure to EOF without retaining the PCM in memory.
+SAMPLE_CLOCK = {'.mp3', '.aac', '.ogg', '.opus', '.mkv', '.webm'}
+
+def probe(audio):
+    reported=reported_duration(audio)
+    if audio.suffix.lower() not in SAMPLE_CLOCK:
+        return reported
+    result=subprocess.run([str(FFBIN/'ffmpeg.exe'),'-v','error','-xerror','-nostdin',
+        '-protocol_whitelist','file,pipe','-i',str(audio),'-map','0:a:0','-vn',
+        '-af','aresample=16000,asetpts=N/SR/TB','-progress','pipe:1','-f','null','-'],
+        capture_output=True,text=True,timeout=1800,env=safe_env(),creationflags=CREATE_NO_WINDOW)
+    progress=dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+    if result.returncode or progress.get('progress')!='end' or not progress.get('out_time_us','').isdigit():
+        fail('Could not measure the complete decoded recording.')
+    seconds=round(int(progress['out_time_us'])*16000/1000000)/16000
+    if seconds<=0: fail('No decoded audio.')
+    if abs(seconds-reported)>.25:
+        print(f'Warning: file reports {reported:.3f}s but decoded audio lasts {seconds:.3f}s. '
+              'Times follow continuous audio; compare with the recording.',file=sys.stderr)
+    return seconds
+
+def selected_end(audio,a,saved_end=None):
+    duration=probe(audio)
+    end=min(duration,a.start+a.seconds) if a.seconds is not None else duration
+    if saved_end is not None and saved_end!=end and audio.suffix.lower() in SAMPLE_CLOCK:
+        old=reported_duration(audio)
+        if saved_end==(min(old,a.start+a.seconds) if a.seconds is not None else old):
+            print(f'Warning: preserving older job end {saved_end:.3f}s instead of {end:.3f}s. '
+                  'Start a separate job for full coverage.',file=sys.stderr)
+            return saved_end
+    return end
 
 def sha256(path):
     h = hashlib.sha256()
@@ -214,10 +247,14 @@ def opus_padding(audio, end):
 
 def read_audio(audio, start, duration, *, audio_filter=None):
     import numpy as np
+    continuous=audio.suffix.lower() in SAMPLE_CLOCK
+    seek=0 if continuous else max(0,start-1)
     args=[str(FFBIN/'ffmpeg.exe'), '-hide_banner','-loglevel','error','-xerror','-threads','1','-nostdin','-protocol_whitelist','file,pipe',
           # A jump into AAC loses its first moment, so land a second early and drop that second.
           # AAC and WMA also stop a little before -t, so ask for more and keep exactly what was wanted.
-          *(['-ss',str(start-1)] if start>1 else []),'-i',str(audio),'-ss',str(min(start,1)),'-t',str(duration+.25),'-map','0:a:0','-vn']
+          *(['-ss',str(seek)] if seek else []),'-i',str(audio),'-ss',str(start-seek),'-t',str(duration+.25),'-map','0:a:0','-vn']
+    if continuous:
+        audio_filter='aresample=16000,asetpts=N/SR/TB'+(','+audio_filter if audio_filter else '')
     if audio_filter:
         args.extend(['-af', audio_filter])
     args.extend(['-ac','1','-ar','16000','-f','f32le','pipe:1'])
@@ -231,17 +268,24 @@ def read_audio(audio, start, duration, *, audio_filter=None):
     if not np.isfinite(signal).all() or (missing>1 and abs(missing-opus_padding(audio,start+duration))>1):
         fail('Incomplete or invalid audio section. Inspect the source.')
     # A single track may still have two channels that cancel in the mono mix.
-    # Check only when the downmix contains a silent 100 ms block.
+    # Residual hum can mask cancellation. Compare quiet 100 ms blocks with
+    # the original channels and recover the left side where the sum collapses.
     blocks=signal[:len(signal)//1600*1600].reshape(-1,1600)
-    quiet=~blocks.any(axis=1)
+    power=np.mean(blocks**2,axis=1)
+    quiet=power<.03**2
     if quiet.any():
         args[args.index('-ac')+1]='2'
         stereo=subprocess.run(args,capture_output=True,timeout=180,env=safe_env(),creationflags=CREATE_NO_WINDOW | BELOW_NORMAL)
         if stereo.returncode or len(stereo.stdout)!=len(p.stdout)*2:
             fail('Cannot check silent audio against the individual channels.')
-        channels=np.frombuffer(stereo.stdout,dtype='<f4')[:blocks.size*2].reshape(-1,3200)
-        if channels[quiet].any():
-            fail('Channels cancel in the mono mix. Inspect individual channels before transcription.')
+        channels=np.frombuffer(stereo.stdout,dtype='<f4')[:blocks.size*2].reshape(-1,1600,2)
+        if not np.isfinite(channels).all(): fail('Invalid audio channel.')
+        cancelled=quiet & (np.mean(channels**2,axis=(1,2))>100*power)
+        if cancelled.any():
+            blocks[cancelled]=channels[cancelled,:,0]
+            first=start+int(np.argmax(cancelled))*.1
+            print(f'Warning: stereo cancellation near {first:.1f}s. Used left channel for affected '
+                  'passages; compare both channels.',file=sys.stderr)
     return signal
 
 def render(segments, meta):
@@ -285,11 +329,14 @@ def main(argv=None, *, expected_sha256=None):
     source_sha256=sha256(audio) if a.run or a.check or expected_sha256 is not None else None
     if expected_sha256 is not None and source_sha256!=expected_sha256:
         fail('Source bytes changed since batch preflight. No output was written for this selection.')
-    duration=probe(audio)
+    saved=None
+    if a.resume or a.check:
+        saved=dc.read(output/'job.json')
+        if not isinstance(saved,dict) or saved.get('version') not in (1,2,3): fail('Invalid job manifest')
+    end=selected_end(audio,a,saved.get('end') if saved else None)
     require_same_source(audio, stamp_before_probe, source_sha256)
-    if not math.isfinite(a.start) or a.start < 0 or a.start >= duration: fail('Start time must be inside the recording.')
+    if not math.isfinite(a.start) or a.start < 0 or a.start >= end: fail('Start time must be inside the recording.')
     if a.seconds is not None and (not math.isfinite(a.seconds) or a.seconds<=0): fail('Seconds must be positive.')
-    end=min(duration,a.start+a.seconds) if a.seconds is not None else duration
     count=math.ceil((end-a.start)/CHUNK)
     if not MODEL.is_dir() or not all((MODEL/n).is_file() for n in ('model.bin','config.json','tokenizer.json','vocabulary.txt')):
         fail('Local speech model is missing. It must be installed separately before transcription.')
@@ -301,10 +348,7 @@ def main(argv=None, *, expected_sha256=None):
         lower_priority()
     identity={'version':1,'audio':str(audio),'audio_sha256':source_sha256,'start':a.start,'end':end,'chunk_seconds':CHUNK,
               'overlap_seconds':OVERLAP,'model':'small.en','model_sha256':sha256(MODEL/'model.bin')}
-    saved=None
-    if a.resume or a.check:
-        saved=dc.read(output/'job.json')
-        if not isinstance(saved,dict) or saved.get('version') not in (1,2,3): fail('Invalid job manifest')
+    if saved is not None:
         if saved['version']==1 and a.vad: fail('Legacy jobs do not use VAD.')
         if saved['version']<3 and a.tape_filter: fail('Legacy jobs do not use the tape filter.')
     version = saved['version'] if saved is not None else 3
@@ -375,8 +419,7 @@ def run_locked(a,audio,output,identity,count,end,source_version):
             snapshot=temp/('source'+audio.suffix)
             shutil.copyfile(audio,snapshot)
             if sha256(snapshot)!=identity['audio_sha256']: fail('The source changed while copying.')
-            duration=probe(snapshot)
-            if (min(duration,a.start+a.seconds) if a.seconds is not None else duration)!=end:
+            if selected_end(snapshot,a,end if a.resume else None)!=end:
                 fail('The source changed while measuring duration.')
         print(f'Local CPU transcription; {count} section(s). No API calls.',flush=True)
         for index in range(done,count):
