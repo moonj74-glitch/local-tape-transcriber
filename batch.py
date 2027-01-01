@@ -9,10 +9,18 @@ from pathlib import Path
 import sys
 import transcriber as t
 
+def unique_fields(pairs):
+    item = {}
+    for key, value in pairs:
+        if key in item:
+            t.fail(f'Duplicate batch field: {key}.')
+        item[key] = value
+    return item
+
 def load_list(filename, threads, recover=False):
     p=t.approved(filename,exists=True)
     if p.suffix.lower()!='.json' or p.stat().st_size>1024*1024: t.fail('Select a JSON list under 1 MB.')
-    items=json.loads(p.read_text(encoding='utf-8-sig'))
+    items=json.loads(p.read_text(encoding='utf-8-sig'), object_pairs_hook=unique_fields)
     if not isinstance(items,list) or not 1<=len(items)<=100: t.fail('The list must contain 1–100 explicitly selected jobs.')
     jobs=[]; destinations=set(); fingerprints={}; intervals_by_digest={}
     for n,item in enumerate(items,1):
@@ -98,7 +106,7 @@ def main(argv=None):
             print(f'Job {i} already complete. No transcription repeated.')
             continue
         print(f'Starting job {i}/{len(jobs)}.',flush=True)
-        t.main(job+['--run']+(['--resume'] if state=='resume' else []),expected_sha256=digest)
+        states[i-1]=t.main(job+['--run']+(['--resume'] if state=='resume' else []),expected_sha256=digest)
     print('Batch complete; all drafts need review. No API calls.',flush=True)
     if args.json:
         print(json.dumps({'mode':'complete','jobs':[{'audio':a,'output':o,'sha256':d,'state':states[i]} for i,(_,d,a,o) in enumerate(jobs)],'api_calls':0},indent=2),flush=True)

@@ -113,12 +113,14 @@ def review(segments,meta):
 def coverage(folder,meta):
     """Require one consecutive prefix. Scan before doing any further work."""
     count=math.ceil((meta['end']-meta['start'])/meta['chunk_seconds'])
-    paths=sorted(folder.glob('section-*.json'))
-    expected=[folder/f'section-{i+1:05d}.json' for i in range(len(paths))]
-    if paths!=expected or len(paths)>count:
+    paths=set(folder.glob('section-*.json'))
+    if paths and meta.get('version')==1:
+        raise ValueError('Legacy sections lack source binding. Preserve them and start a new job.')
+    if len(paths)>count or any(folder/f'section-{i+1:05d}.json' not in paths for i in range(len(paths))):
         raise ValueError('Unexpected sections or gap in saved sections. Inspect the job.')
     segments=[]
-    for i,path in enumerate(paths):
+    for i in range(len(paths)):
+        path=folder/f'section-{i+1:05d}.json'
         start=meta['start']+i*meta['chunk_seconds']
         stop=min(meta['end'],start+meta['chunk_seconds'])
         segments.extend(verify(read(path),i,start,stop,meta))

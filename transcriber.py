@@ -34,7 +34,13 @@ def fail(message):
 
 def approved(raw, *, exists, folder=False, allow_job=False):
     p = Path(raw)
-    if p.drive.lower()!='c:' or ':' in str(p)[2:] or '..' in p.parts or any(q.endswith((' ','.')) for q in p.parts): fail('Use a normal absolute path on C: outside OneDrive.')
+    if os.name == 'nt':
+        if p.drive.lower()!='c:' or ':' in str(p)[2:]:
+            fail('Use a normal absolute path on C: outside OneDrive.')
+    elif not ROOT.is_absolute() or ':' in str(p) or '\\' in str(p):
+        fail('Configure an absolute local root and use native paths.')
+    if '..' in p.parts or any(q.endswith((' ','.')) for q in p.parts):
+        fail('Use a normal absolute path without traversal.')
     if not p.is_absolute() or str(p).startswith(('\\\\', '//')) or 'onedrive' in str(p).lower():
         fail('Paths must be absolute local paths outside OneDrive.')
     root = ROOT.resolve(strict=True)
@@ -66,7 +72,10 @@ def probe(audio):
         fail('Recording has no usable duration.')
     if not math.isfinite(duration) or duration <= 0 or not any(s.get('codec_type') == 'audio' for s in data.get('streams', [])):
         fail('Recording must contain audio with a known duration.')
-    audio_track=next(s for s in data['streams'] if s.get('codec_type')=='audio')
+    tracks=[s for s in data['streams'] if s.get('codec_type')=='audio']
+    if len(tracks)!=1:
+        fail('Multiple audio tracks. Select a single-track recording to avoid omitting audio.')
+    audio_track=tracks[0]
     if audio_track.get('duration') not in (None,'N/A'):
         duration=float(audio_track['duration'])
     if not math.isfinite(duration) or duration<=0: fail('Invalid audio duration.')
@@ -80,6 +89,16 @@ def sha256(path):
         for block in iter(lambda: f.read(4*1024*1024), b''): h.update(block)
     return h.hexdigest()
 
+def source_stamp(path):
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+def require_same_source(path, stamp, expected_hash=None):
+    # Equal-length replacements can share a filesystem timestamp. Metadata
+    # alone is not enough when accepting a duration or saving reusable work.
+    if source_stamp(path) != stamp or (expected_hash is not None and sha256(path) != expected_hash):
+        fail('The source changed. Restore the original before resuming.')
+
 def stamp(t, srt=False):
     ms = max(0, round(t*1000)); h, rem = divmod(ms, 3600000); m, rem = divmod(rem, 60000); s, milli = divmod(rem, 1000)
     return f'{h:02d}:{m:02d}:{s:02d}{"," if srt else "."}{milli:03d}'
@@ -89,7 +108,6 @@ def exclusive(path, data):
 
 @contextmanager
 def job_lock(folder):
-    import msvcrt
     lock=folder/'job.lock'
     if lock.is_symlink() or (lock.exists() and not lock.is_file()):
         fail('Job lock is not a regular file.')
@@ -99,6 +117,15 @@ def job_lock(folder):
     fd=os.open(lock,os.O_CREAT | os.O_RDWR | getattr(os,'O_BINARY',0),0o600)
     acquired=False
     try:
+        if os.name != 'nt':
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fail('Another process is using this job; wait for it to finish.')
+            yield
+            return  # Closing fd releases flock.
+        import msvcrt
         if os.fstat(fd).st_size==0: os.write(fd,b'0')
         os.lseek(fd,0,os.SEEK_SET)
         try: msvcrt.locking(fd,msvcrt.LK_NBLCK,1); acquired=True
@@ -113,6 +140,19 @@ def job_lock(folder):
 def recording_lock(source_hash):
     # Same bytes in two differently named selections must not run together.
     # Windows releases this handle on process exit, even on a crash.
+    if sys.platform.startswith('linux'):
+        # A local abstract socket is released on exit, including after a crash.
+        import errno
+        import socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock:
+            try:
+                lock.bind('\0TapeDraft-' + source_hash)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                fail('Another local transcriber job has this recording open.')
+            yield
+        return
     import ctypes
     from ctypes import wintypes as w
     dll=ctypes.WinDLL('kernel32',use_last_error=True)
@@ -161,7 +201,8 @@ def read_audio(audio, start, duration, *, audio_filter=None):
     p=subprocess.run(args, capture_output=True, timeout=180, env=safe_env(), creationflags=CREATE_NO_WINDOW | BELOW_NORMAL)
     if p.returncode or not p.stdout or len(p.stdout)%4: fail('Could not decode this audio section; progress is preserved.')
     signal=np.frombuffer(p.stdout, dtype='<f4').copy()
-    if len(signal)<(duration-.20)*16000 or not np.isfinite(signal).all():
+    # Allow one sample of rounding, not a missing fraction of a word.
+    if len(signal)<round(duration*16000)-1 or not np.isfinite(signal).all():
         fail('Incomplete or invalid audio section. Inspect the source.')
     return signal
 
@@ -199,7 +240,12 @@ def main(argv=None, *, expected_sha256=None):
     audio=approved(a.audio,exists=True)
     if audio.suffix.lower() not in EXT: fail('Unsupported recording extension.')
     output=approved(a.output,exists=a.resume or a.check,folder=a.resume or a.check)
+    stamp_before_probe=source_stamp(audio)
+    source_sha256=sha256(audio) if a.run or a.check else expected_sha256
+    if expected_sha256 is not None and source_sha256!=expected_sha256:
+        fail('Source bytes changed since batch preflight. No output was written for this selection.')
     duration=probe(audio)
+    require_same_source(audio, stamp_before_probe, source_sha256)
     if not math.isfinite(a.start) or a.start < 0 or a.start >= duration: fail('Start time must be inside the recording.')
     if a.seconds is not None and (not math.isfinite(a.seconds) or a.seconds<=0): fail('Seconds must be positive.')
     end=min(duration,a.start+a.seconds) if a.seconds is not None else duration
@@ -212,15 +258,14 @@ def main(argv=None, *, expected_sha256=None):
           'note':'No transcription or output created. Add --run to start.'},indent=2)); return
     if a.run:
         lower_priority()
-    source_sha256=sha256(audio)
-    if expected_sha256 is not None and source_sha256!=expected_sha256:
-        fail('Source bytes changed since batch preflight. No output was written for this selection.')
     identity={'version':1,'audio':str(audio),'audio_sha256':source_sha256,'start':a.start,'end':end,'chunk_seconds':CHUNK,
               'overlap_seconds':OVERLAP,'model':'small.en','model_sha256':sha256(MODEL/'model.bin')}
     saved=None
     if a.resume or a.check:
         saved=dc.read(output/'job.json')
         if not isinstance(saved,dict) or saved.get('version') not in (1,2,3): fail('Invalid job manifest')
+        if saved['version']==1 and a.resume:
+            fail('Legacy jobs lack section source binding. Preserve the folder and start a new job.')
         if saved['version']==1 and a.vad: fail('Legacy jobs do not use VAD.')
         if saved['version']<3 and a.tape_filter: fail('Legacy jobs do not use the tape filter.')
     version = saved['version'] if saved is not None else 3
@@ -242,18 +287,27 @@ def main(argv=None, *, expected_sha256=None):
               listening=dc.review(segments,identity) if done==count else [])))
         return state
     with recording_lock(identity['audio_sha256']):
-        run_locked(a,audio,output,identity,count,end)
+        return run_locked(a,audio,output,identity,count,end,stamp_before_probe)
 
-def run_locked(a,audio,output,identity,count,end):
-    if not a.resume: output.mkdir()
+def run_locked(a,audio,output,identity,count,end,source_version):
+    manifest=output/'job.json'
+    if not a.resume:
+        output.mkdir()
+        try:
+            exclusive(manifest,json.dumps(identity,indent=2)+'\n')
+        except BaseException:
+            # Roll back only this run's still-empty directory, never saved work.
+            try:
+                output.rmdir()
+            except OSError:
+                pass
+            raise
     with job_lock(output):
-        manifest=output/'job.json'
+        if dc.read(manifest)!=identity: fail('Manifest changed while acquiring the job lock.')
         if a.resume:
-            if dc.read(manifest)!=identity: fail('Manifest changed while acquiring the job lock.')
             state,done,all_segments=dc.inspect(output,identity,render)
             if state=='complete': fail('Final files already exist. Preserve this job.')
         else:
-            exclusive(manifest,json.dumps(identity,indent=2)+'\n')
             done,all_segments=0,[]
         os.environ.update({'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','HF_HUB_DISABLE_TELEMETRY':'1',
                            'OMP_NUM_THREADS':str(a.threads),'OPENBLAS_NUM_THREADS':str(a.threads),'MKL_NUM_THREADS':str(a.threads)})
@@ -266,14 +320,25 @@ def run_locked(a,audio,output,identity,count,end):
                 from faster_whisper import WhisperModel
                 model=WhisperModel(str(MODEL),device='cpu',compute_type='int8',cpu_threads=a.threads,num_workers=1,local_files_only=True)
             decode_start=max(a.start,start-OVERLAP); decode_end=min(end,stop+OVERLAP)
+            require_same_source(audio, source_version)
             signal=read_audio(audio,decode_start,decode_end-decode_start,
                               audio_filter=identity.get('audio_filter'))
-            parts,info=model.transcribe(signal,language='en',beam_size=5,vad_filter=a.vad,condition_on_previous_text=False)
+            require_same_source(audio, source_version, identity['audio_sha256'])
+            # Unsigned 8-bit PCM is centered at 128; float PCM at zero.
+            silent = (signal.count(128)==len(signal) if isinstance(signal, bytes)
+                      else len(signal)>0 and not signal.any())
+            if silent:
+                parts=()
+            else:
+                parts,info=model.transcribe(signal,language='en',beam_size=5,vad_filter=a.vad,condition_on_previous_text=False)
             segments=[]
             for seg in parts:
                 # Model padding can put a cue beyond the audio supplied for this section.
-                left=max(decode_start,decode_start+float(seg.start))
-                right=min(decode_end,decode_start+float(seg.end))
+                begin,finish=float(seg.start),float(seg.end)
+                if not math.isfinite(begin) or not math.isfinite(finish):
+                    fail('Invalid model timestamp; section not saved.')
+                left=max(decode_start,decode_start+begin)
+                right=min(decode_end,decode_start+finish)
                 midpoint=(left+right)/2
                 rounded_left,rounded_right=round(left,3),round(right,3)
                 text=seg.text.strip()
@@ -283,15 +348,19 @@ def run_locked(a,audio,output,identity,count,end):
             record=dict(index=index,start=start,end=stop,segments=segments)
             if identity['version']>=2: dc.seal(record,identity)
             dc.verify(record,index,start,stop,identity)
+            require_same_source(audio, source_version)
             exclusive(section,json.dumps(record,ensure_ascii=False,indent=2,allow_nan=False)+'\n')
             all_segments.extend(segments); print(f'Section {index+1}/{count}: saved.',flush=True)
         if sha256(audio)!=identity['audio_sha256']:
             fail('The source changed during transcription; saved sections need review and no final transcript was created.')
+        require_same_source(audio, source_version)
         done,verified=dc.coverage(output,identity)
         if done!=count or verified!=all_segments or dc.read(manifest)!=identity: fail('Job changed during processing.')
         dc.finalize(output,identity,dc.final_data(render,verified,identity))
-        dc.inspect(output,identity,render)
+        state,_,_=dc.inspect(output,identity,render)
+        if state!='complete': fail('Finalization incomplete. Resume this job.')
         print(f'Finished. Drafts saved in {output}. No API calls.',flush=True)
+        return state
 
 def console_main():
     # Packaged command parity with direct execution. Vibe Computer Code, 2026-12-18.
