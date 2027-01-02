@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 from contextlib import contextmanager, ExitStack
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -89,11 +90,12 @@ def reported_duration(audio):
 # not sample counts. Measure to EOF without retaining the PCM in memory.
 SAMPLE_CLOCK = {'.mp3', '.aac', '.ogg', '.opus', '.mkv', '.webm'}
 
-def probe(audio):
+@lru_cache(maxsize=4)
+def clocks(audio,stamp):
+    """The length the file reports, and the length of the sound really in it. Kept, because every piece asks."""
     reported=reported_duration(audio)
-    if audio.suffix.lower() not in SAMPLE_CLOCK:
-        return reported
-    result=subprocess.run([str(FFBIN/'ffmpeg.exe'),'-v','error','-xerror','-nostdin',
+    # No -xerror: one damaged spot must not refuse the whole tape. The piece it is in still stops.
+    result=subprocess.run([str(FFBIN/'ffmpeg.exe'),'-v','error','-nostdin',
         '-protocol_whitelist','file,pipe','-i',str(audio),'-map','0:a:0','-vn',
         '-af','aresample=16000,asetpts=N/SR/TB','-progress','pipe:1','-f','null','-'],
         capture_output=True,text=True,timeout=1800,env=safe_env(),creationflags=CREATE_NO_WINDOW)
@@ -102,10 +104,17 @@ def probe(audio):
         fail('Could not measure the complete decoded recording.')
     seconds=round(int(progress['out_time_us'])*16000/1000000)/16000
     if seconds<=0: fail('No decoded audio.')
+    if result.stderr.strip():
+        print('Warning: this recording has a damaged spot. The work stops there; what is done before it is kept.',file=sys.stderr)
     if abs(seconds-reported)>.25:
         print(f'Warning: file reports {reported:.3f}s but decoded audio lasts {seconds:.3f}s. '
               'Times follow continuous audio; compare with the recording.',file=sys.stderr)
-    return seconds
+    return reported,seconds
+
+def probe(audio):
+    if audio.suffix.lower() not in SAMPLE_CLOCK:
+        return reported_duration(audio)
+    return clocks(audio,source_stamp(audio))[1]
 
 def selected_end(audio,a,saved_end=None):
     duration=probe(audio)
@@ -247,7 +256,11 @@ def opus_padding(audio, end):
 
 def read_audio(audio, start, duration, *, audio_filter=None):
     import numpy as np
-    continuous=audio.suffix.lower() in SAMPLE_CLOCK
+    # Only a file whose own clock is wrong is counted from its first moment: that is slow in a long tape.
+    continuous=False
+    if audio.suffix.lower() in SAMPLE_CLOCK:
+        reported,seconds=clocks(audio,source_stamp(audio))
+        continuous=abs(seconds-reported)>.25
     seek=0 if continuous else max(0,start-1)
     args=[str(FFBIN/'ffmpeg.exe'), '-hide_banner','-loglevel','error','-xerror','-threads','1','-nostdin','-protocol_whitelist','file,pipe',
           # A jump into AAC loses its first moment, so land a second early and drop that second.
