@@ -55,7 +55,7 @@ def approved(raw, *, exists, folder=False, allow_job=False):
     if not exists and allow_job and actual.exists():
         return approved(str(actual),exists=True,folder=True)
     if not exists and actual.exists():
-        fail('Output already exists; use --resume only for an existing job.')
+        fail('Output already exists. Choose another name. (--resume is only for going on with a transcription job.)')
     return actual
 
 def safe_env():
